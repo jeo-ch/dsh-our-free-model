@@ -2,6 +2,11 @@ name: build-macos
 
 # 在 macOS 上构建 Our Free Model 桌面壳的 .dmg（未签名，本地使用需绕过 Gatekeeper）。
 # 手动触发，或在打 v* 标签时自动构建并上传为构件。
+#
+# 架构由 workflow_dispatch 的 `arch` 输入决定：`intel` 产出 x86_64 dmg
+# （macos-15-intel 是 GitHub 现存的标准 Intel runner，macos-13 已于
+# 2025-12-04 退役），`arm64` 产出 Apple Silicon dmg，`both`（默认）两者都建。
+# 打 v* 标签时没有输入可用，同样构建两种架构。
 on:
   workflow_dispatch:
     inputs:
@@ -9,6 +14,15 @@ on:
         description: 发布 dmg 到哪个 Release（留空仅构建构件）
         required: false
         type: string
+      arch:
+        description: 构建哪种 CPU 架构的 dmg
+        required: false
+        type: choice
+        default: both
+        options:
+          - both
+          - intel
+          - arm64
   push:
     tags:
       - 'v*'
@@ -17,8 +31,33 @@ permissions:
   contents: write
 
 jobs:
+  # 矩阵无法直接读 inputs，所以先算出要跑哪些架构，再交给 build。
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      arches: ${{ steps.plan.outputs.arches }}
+    steps:
+      - id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ARCH_INPUT: ${{ inputs.arch }}
+        run: |
+          case "$EVENT_NAME:$ARCH_INPUT" in
+            workflow_dispatch:intel) arches='["intel"]' ;;
+            workflow_dispatch:arm64) arches='["arm64"]' ;;
+            *) arches='["arm64","intel"]' ;;
+          esac
+          echo "arches=$arches" >> "$GITHUB_OUTPUT"
+          echo "构建架构：$arches"
+
   build:
-    runs-on: macos-latest
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.plan.outputs.arches) }}
+    # macos-15-intel 是 x86_64；其余标签是 arm64。
+    runs-on: ${{ matrix.arch == 'intel' && 'macos-15-intel' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -32,6 +71,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: packages/desktop/src-tauri
+          # 两个矩阵腿跑在不同架构上，CocoaPods/cargo 产物不通用，分开缓存。
+          key: ${{ matrix.arch }}
       # The desktop build stages the model workspace's engine binary, and
       # `scripts/prepare-desktop.mjs` refuses to package an installer without one
       # for the host platform. The repository only records `win32-x64` in
@@ -73,7 +114,7 @@ jobs:
       - name: Upload dmg
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ofm-desktop-macos
+          name: ofm-desktop-macos-${{ matrix.arch }}
           path: packages/desktop/src-tauri/target/release/bundle/dmg/*.dmg
           if-no-files-found: error
           retention-days: 7
@@ -82,6 +123,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.releaseTag }}
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           dmg=$(ls packages/desktop/src-tauri/target/release/bundle/dmg/*.dmg | head -1)
@@ -98,7 +140,8 @@ jobs:
           | 项 / Item | 值 / Value |
           |---|---|
           | 版本 / Version | ${version} |
-          | 架构 / Arch | ${arch} |
+          | 架构 / Arch | ${arch}（${MATRIX_ARCH}） |
+          | dmg 文件 / File | $(basename "$dmg") |
 
           ### 可信性 / Trust
 
@@ -135,16 +178,21 @@ jobs:
             echo "- 构建记录 / CI run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo "- SHA256: $sha"
           } >> release-notes.md
-          cp release-notes.md MACOS-COMMUNITY-NOTES.md
+          # 两个架构腿各自上传自己的说明文件，互不覆盖。
+          notes_name="MACOS-COMMUNITY-NOTES-${MATRIX_ARCH}.md"
+          cp release-notes.md "$notes_name"
           release_notes="ofm-release-body.md"
           node scripts/release-notes.mjs "$RELEASE_TAG" > "$release_notes"
           # Both platform jobs use the same release-note source, so whichever
-          # reaches the tag first creates the same formal Release body.
+          # reaches the tag first creates the same formal Release body. Two
+          # macOS matrix legs can race here, so a failed create is only fatal
+          # when the Release still does not exist afterwards.
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" \
               --title "$RELEASE_TAG" \
               --notes-file "$release_notes" \
-              --target "$GITHUB_SHA"
+              --target "$GITHUB_SHA" \
+              || gh release view "$RELEASE_TAG" >/dev/null
           fi
           gh release view "$RELEASE_TAG" >/dev/null
-          gh release upload "$RELEASE_TAG" "$dmg" MACOS-COMMUNITY-NOTES.md --clobber
+          gh release upload "$RELEASE_TAG" "$dmg" "$notes_name" --clobber
