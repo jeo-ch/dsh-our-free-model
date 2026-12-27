@@ -130,6 +130,9 @@ jobs:
           sha=$(shasum -a 256 "$dmg" | awk '{print $1}')
           version=$(node -p "require('./packages/desktop/package.json').version")
           arch=$(uname -m)
+          # 下方 heredoc 不加引号（要展开 ${version} 等），因此其中的反引号必须
+          # 写成 \`，否则会被当成命令替换执行——早先版本的代码围栏真的把 xattr
+          # 在 runner 上跑了一遍，并把围栏内容从说明文件里吃掉。
           cat > release-notes.md <<NOTES
           ## 非官方社区构建 / Unofficial community build
 
@@ -158,15 +161,15 @@ jobs:
           1. 访达中右键（Control 点按）应用图标 → 「打开」→ 再次确认。In Finder, Control-click the app → Open → confirm again.
           2. 终端清除隔离属性 / remove the quarantine attribute:
 
-          ```bash
+          \`\`\`bash
           xattr -cr /Applications/Our\ Free\ Model.app
-          ```
+          \`\`\`
 
           3. 仍提示损坏时用 sudo / if it still complains:
 
-          ```bash
+          \`\`\`bash
           sudo xattr -rd com.apple.quarantine '/Applications/Our Free Model.app'
-          ```
+          \`\`\`
 
           4. 系统设置 → 隐私与安全性 → 「仍要打开」。System Settings → Privacy & Security → Open Anyway.
 
@@ -182,7 +185,14 @@ jobs:
           notes_name="MACOS-COMMUNITY-NOTES-${MATRIX_ARCH}.md"
           cp release-notes.md "$notes_name"
           release_notes="ofm-release-body.md"
-          node scripts/release-notes.mjs "$RELEASE_TAG" > "$release_notes"
+          # 本仓库的标签形如 OFMv3.2.8，而 scripts/release-notes.mjs 只接受
+          # v3.2.8 / 3.2.8（它只剥掉前导 v）。正文按规范化后的版本取，
+          # gh 命令仍用真实标签，避免 "Invalid release tag" 中断发布。
+          notes_tag=$(printf '%s' "$RELEASE_TAG" | sed -E 's/^OFMv?/v/')
+          if ! node scripts/release-notes.mjs "$notes_tag" > "$release_notes"; then
+            echo "::warning::release notes unavailable for $RELEASE_TAG (tried $notes_tag); using the bare title"
+            printf '# %s\n' "$RELEASE_TAG" > "$release_notes"
+          fi
           # Both platform jobs use the same release-note source, so whichever
           # reaches the tag first creates the same formal Release body. Two
           # macOS matrix legs can race here, so a failed create is only fatal

@@ -83,7 +83,13 @@ jobs:
           tarball_sha=$(sha256sum "$tarball" | awk '{print $1}')
 
           release_notes="ofm-release-body.md"
-          node scripts/release-notes.mjs "$RELEASE_TAG" > "$release_notes"
+          # 本仓库标签形如 OFMv3.2.8，而 scripts/release-notes.mjs 只接受
+          # v3.2.8 / 3.2.8；正文按规范化版本取，gh 命令仍用真实标签。
+          notes_tag=$(printf '%s' "$RELEASE_TAG" | sed -E 's/^OFMv?/v/')
+          if ! node scripts/release-notes.mjs "$notes_tag" > "$release_notes"; then
+            echo "::warning::release notes unavailable for $RELEASE_TAG (tried $notes_tag); using the bare title"
+            printf '# %s\n' "$RELEASE_TAG" > "$release_notes"
+          fi
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" \
               --title "$RELEASE_TAG" \
